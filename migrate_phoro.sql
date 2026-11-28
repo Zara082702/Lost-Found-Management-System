@@ -1,0 +1,2 @@
+USE hcdc_lostfound;
+ALTER TABLE items ADD COLUMN photo VARCHAR(100) DEFAULT NULL;
