@@ -4,7 +4,7 @@ require __DIR__ . '/config.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
-ini_set('display_errors', '0');                 
+ini_set('display_errors', '0');
 session_set_cookie_params(['httponly' => true, 'samesite' => 'Strict', 'secure' => !empty($_SERVER['HTTPS'])]);
 session_start();
 
@@ -27,43 +27,127 @@ set_exception_handler(function (Throwable $e) { error_log($e->getMessage()); fai
 $action = $_GET['action'] ?? '';
 $in = input();
 
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($action, ['login', 'register'], true)) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($action, ['login', 'register', 'verify', 'resend_code'], true)) {
     $tok = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
     if (!isset($_SESSION['csrf']) || !hash_equals($_SESSION['csrf'], $tok)) fail('Session expired. Refresh the page.', 403);
 }
 
 function start_session_for(array $u): void {
     session_regenerate_id(true);
-    $_SESSION['user'] = ['id' => (int)$u['id'], 'student_id' => $u['student_id'], 'full_name' => $u['full_name'], 'grade' => $u['grade'], 'role' => $u['role']];
+    $_SESSION['user'] = [
+        'id' => (int)$u['id'],
+        'student_id' => $u['student_id'],
+        'full_name' => $u['full_name'],
+        'grade' => $u['grade'],
+        'role' => $u['role'],
+        'email' => $u['email'] ?? null,
+        'email_verified' => (int)($u['email_verified'] ?? 0),
+    ];
     $_SESSION['csrf'] = bin2hex(random_bytes(32));
 }
 function session_payload(): array { return ['user' => me(), 'csrf' => $_SESSION['csrf'] ?? null]; }
 
+function send_verification_email(string $to, string $name, string $code): bool {
+    $subject = 'Your Lost & Found Verification Code';
+    $body = "Hi {$name},\n\nYour 6-digit verification code is: {$code}\n\nThis code expires in 15 minutes.";
+    $headers = "From: no-reply@localhost\r\nContent-Type: text/plain; charset=UTF-8";
+
+    $sent = @mail($to, $subject, $body, $headers);
+    if (!$sent) {
+        error_log("[DEV MAIL] Verification code for {$to}: {$code}");
+    }
+    return true;
+}
+
 switch ($action) {
 
-case 'register': 
+case 'register':
     $sid = check_len(clean($in['student_id'] ?? ''), 4, 30, 'Student ID');
     if (!preg_match('/^[A-Za-z0-9\-]+$/', $sid)) fail('Student ID may only use letters, numbers and dashes.');
     $name = check_len(clean($in['full_name'] ?? ''), 2, 100, 'Full name');
     $grade = check_len(clean($in['grade'] ?? ''), 1, 30, 'Grade / section');
+    $email = clean($in['email'] ?? '');
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($email) > 120) {
+        fail('Enter a valid school email address.');
+    }
+    // Optional domain restriction example:
+    // if (!str_ends_with(strtolower($email), '@hcdc.edu.ph')) fail('Use your school email address.');
+
     $pw = (string)($in['password'] ?? '');
     if (strlen($pw) < 8) fail('Password must be at least 8 characters.');
-    $st = db()->prepare('SELECT id FROM users WHERE student_id = ?'); $st->execute([$sid]);
+
+    $st = db()->prepare('SELECT id FROM users WHERE student_id = ?');
+    $st->execute([$sid]);
     if ($st->fetch()) fail('That Student ID is already registered.', 409);
-    $st = db()->prepare("INSERT INTO users (student_id, full_name, grade, password_hash, role) VALUES (?,?,?,?, 'student')");
-    $st->execute([$sid, $name, $grade, password_hash($pw, PASSWORD_DEFAULT)]);
+
+    $code = (string)random_int(100000, 999999);
+    $expires = date('Y-m-d H:i:s', time() + 900);
+
+    $st = db()->prepare("INSERT INTO users (student_id, full_name, grade, email, email_verified, verify_code, verify_expires, password_hash, role) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'student')");
+    $st->execute([$sid, $name, $grade, $email, $code, $expires, password_hash($pw, PASSWORD_DEFAULT)]);
+
+    send_verification_email($email, $name, $code);
     out(['ok' => true], 201);
 
-case 'login': 
+case 'login':
     $role = ($in['role'] ?? '') === 'admin' ? 'admin' : 'student';
-    $sid = clean($in['student_id'] ?? ''); $pw = (string)($in['password'] ?? '');
+    $sid = clean($in['student_id'] ?? '');
+    $pw = (string)($in['password'] ?? '');
     if ($sid === '' || $pw === '') fail('Enter your ID and password.');
-    $st = db()->prepare('SELECT * FROM users WHERE student_id = ? AND role = ?'); $st->execute([$sid, $role]);
+
+    $st = db()->prepare('SELECT * FROM users WHERE student_id = ? AND role = ?');
+    $st->execute([$sid, $role]);
     $u = $st->fetch();
     if (!$u || !password_verify($pw, $u['password_hash'])) fail('Wrong ID or password.', 401);
+
+    if ($role === 'student' && !(int)($u['email_verified'] ?? 0)) {
+        out(['error' => 'Please verify your email first.', 'verify' => true], 403);
+    }
+
     start_session_for($u);
     out(session_payload());
+
+case 'verify':
+    $sid = clean($in['student_id'] ?? '');
+    $code = preg_replace('/\D/', '', (string)($in['code'] ?? ''));
+    if ($sid === '' || strlen($code) !== 6) fail('Enter the 6-digit verification code.');
+
+    $st = db()->prepare("SELECT id, email_verified, verify_code, verify_expires FROM users WHERE student_id = ? AND role = 'student'");
+    $st->execute([$sid]);
+    $u = $st->fetch();
+    if (!$u) fail('Account not found.', 404);
+    if ((int)$u['email_verified'] === 1) out(['ok' => true]);
+
+    if (!$u['verify_code'] || !$u['verify_expires'] || strtotime($u['verify_expires']) < time()) {
+        fail('That code has expired. Click "Send a new code".');
+    }
+    if (!hash_equals((string)$u['verify_code'], $code)) {
+        fail('Invalid verification code.');
+    }
+
+    db()->prepare('UPDATE users SET email_verified = 1, verify_code = NULL, verify_expires = NULL WHERE id = ?')
+        ->execute([$u['id']]);
+    out(['ok' => true]);
+
+case 'resend_code':
+    $sid = clean($in['student_id'] ?? '');
+    if ($sid === '') fail('Missing Student ID.');
+
+    $st = db()->prepare("SELECT id, full_name, email, email_verified FROM users WHERE student_id = ? AND role = 'student'");
+    $st->execute([$sid]);
+    $u = $st->fetch();
+    if (!$u) fail('Account not found.', 404);
+    if ((int)$u['email_verified'] === 1) fail('This account is already verified.');
+    if (empty($u['email'])) fail('No school email is on file for this account.');
+
+    $code = (string)random_int(100000, 999999);
+    $expires = date('Y-m-d H:i:s', time() + 900);
+
+    db()->prepare('UPDATE users SET verify_code = ?, verify_expires = ? WHERE id = ?')
+        ->execute([$code, $expires, $u['id']]);
+
+    send_verification_email($u['email'], $u['full_name'], $code);
+    out(['ok' => true]);
 
 case 'me': out(session_payload());
 
@@ -74,21 +158,20 @@ case 'items_list':
     if ($u['role'] === 'admin') {
         $rows = db()->query('SELECT i.*, u.full_name reporter, u.student_id reporter_sid FROM items i JOIN users u ON u.id = i.reporter_id ORDER BY i.created_at DESC')->fetchAll();
     } else {
-        
         $st = db()->prepare('SELECT * FROM items WHERE reporter_id = ? ORDER BY created_at DESC'); $st->execute([$u['id']]);
         $rows = $st->fetchAll();
     }
     out($rows);
 
-    case 'lost_catalog': 
+case 'lost_catalog':
     need('student');
     out(db()->query("SELECT id, name, category, location, date_event, description, IF(category = 'Wallet / ID', NULL, photo) AS photo FROM items WHERE type='lost' AND status IN ('pending','stored') ORDER BY created_at DESC")->fetchAll());
 
-case 'catalog': 
+case 'catalog':
     need('student');
     out(db()->query("SELECT id, name, category, location, date_event, description, IF(category = 'Wallet / ID', NULL, photo) AS photo FROM items WHERE type='found' AND status='stored' ORDER BY created_at DESC")->fetchAll());
 
-case 'item_save': 
+case 'item_save':
     $u = need();
     $type = $in['type'] ?? ''; if (!in_array($type, ['lost', 'found'], true)) fail('Choose lost or found.');
     $name = check_len(clean($in['name'] ?? ''), 2, 100, 'Item name');
@@ -109,7 +192,7 @@ case 'item_save':
         $status = $in['status'] ?? 'pending'; if (!in_array($status, ['pending', 'stored', 'returned', 'closed'], true)) fail('Bad status.');
         $st = db()->prepare('UPDATE items SET type=?,name=?,category=?,description=?,location=?,date_event=?,status=? WHERE id=?');
         $st->execute([$type, $name, $cat, $desc, $loc, $date, $status, $id]);
-    } else { 
+    } else {
         $st = db()->prepare("UPDATE items SET type=?,name=?,category=?,description=?,location=?,date_event=? WHERE id=? AND reporter_id=? AND status='pending'");
         $st->execute([$type, $name, $cat, $desc, $loc, $date, $id, $u['id']]);
         if ($st->rowCount() === 0) fail('This report can no longer be edited.', 403);
@@ -124,17 +207,49 @@ case 'item_delete':
     out(['ok' => true]);
 
 case 'claim_create':
-    $u = need('student'); $iid = (int)($in['item_id'] ?? 0);
-    $proof = check_len(clean($in['proof_text'] ?? ''), 10, 1000, 'Proof of ownership');
+    $u = need('student');
+    $iid = (int)($in['item_id'] ?? 0);
+    $lastSeen = check_len(clean($in['last_seen_location'] ?? ''), 3, 150, 'Last seen / found location');
+    $proof = check_len(clean($in['proof_text'] ?? ''), 10, 1000, 'Proof details');
     $psid = clean($in['proof_student_id'] ?? '');
     if ($psid !== $u['student_id']) fail('Enter your own Student ID to verify.');
-    $st = db()->prepare("SELECT id FROM items WHERE id=? AND type='found' AND status='stored'"); $st->execute([$iid]);
-    if (!$st->fetch()) fail('That item is not available to claim.', 404);
-    $st = db()->prepare("SELECT id FROM claims WHERE item_id=? AND claimant_id=? AND status='pending'"); $st->execute([$iid, $u['id']]);
-    if ($st->fetch()) fail('You already sent a claim for this item.', 409);
-    $st = db()->prepare('INSERT INTO claims (item_id,claimant_id,proof_student_id,proof_text) VALUES (?,?,?,?)');
-    $st->execute([$iid, $u['id'], $psid, $proof]);
-    out(['ok' => true], 201);
+
+    $st = db()->prepare("SELECT id, type FROM items WHERE id=? AND status IN ('stored','pending')");
+    $st->execute([$iid]);
+    $item = $st->fetch();
+    if (!$item) fail('That item is not available.', 404);
+
+    $st = db()->prepare("SELECT id FROM claims WHERE item_id=? AND claimant_id=? AND status='pending'");
+    $st->execute([$iid, $u['id']]);
+    if ($st->fetch()) fail('You already submitted a request for this item.', 409);
+
+    $st = db()->prepare('INSERT INTO claims (item_id, claimant_id, proof_student_id, last_seen_location, proof_text) VALUES (?, ?, ?, ?, ?)');
+    $st->execute([$iid, $u['id'], $psid, $lastSeen, $proof]);
+    out(['ok' => true, 'id' => (int)db()->lastInsertId()], 201);
+
+    
+    case 'claim_photo':
+    $u = need('student');
+    $id = (int)($_POST['id'] ?? 0);
+    $st = db()->prepare("SELECT claimant_id, status, proof_photo FROM claims WHERE id=?");
+    $st->execute([$id]);
+    $cl = $st->fetch();
+    if (!$cl || (int)$cl['claimant_id'] !== $u['id'] || $cl['status'] !== 'pending') fail('Not allowed.', 403);
+
+    $f = $_FILES['photo'] ?? null;
+    if (!$f || $f['error'] !== UPLOAD_ERR_OK) fail('Photo upload failed.');
+    if ($f['size'] > 3 * 1024 * 1024) fail('Photo must be 3 MB or smaller.');
+    $info = @getimagesize($f['tmp_name']);
+    $ext = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'][$info['mime'] ?? ''] ?? null;
+    if (!$ext) fail('Only JPG, PNG or WebP images are allowed.');
+
+    $name = 'claim_' . bin2hex(random_bytes(10)) . '.' . $ext;
+    if (!is_dir(__DIR__ . '/uploads')) mkdir(__DIR__ . '/uploads', 0755);
+    if (!move_uploaded_file($f['tmp_name'], __DIR__ . '/uploads/' . $name)) fail('Could not save the photo.', 500);
+    if ($cl['proof_photo']) @unlink(__DIR__ . '/uploads/' . basename($cl['proof_photo']));
+
+    db()->prepare('UPDATE claims SET proof_photo=? WHERE id=?')->execute([$name, $id]);
+    out(['ok' => true, 'photo' => $name]);
 
 case 'claims_list':
     $u = need();
@@ -153,7 +268,8 @@ case 'claim_decide':
         $pdo->prepare("UPDATE items SET status='returned' WHERE id=(SELECT item_id FROM (SELECT item_id FROM claims WHERE id=?) t)")->execute([$id]);
     }
     $pdo->commit(); out(['ok' => true]);
-case 'item_photo': 
+
+case 'item_photo':
     $u = need(); $id = (int)($_POST['id'] ?? 0);
     $st = db()->prepare('SELECT reporter_id, status, photo FROM items WHERE id=?'); $st->execute([$id]); $it = $st->fetch();
     if (!$it || ($u['role'] !== 'admin' && ((int)$it['reporter_id'] !== $u['id'] || $it['status'] !== 'pending'))) fail('Not allowed.', 403);
