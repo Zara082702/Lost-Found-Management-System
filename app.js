@@ -40,7 +40,7 @@ function authView(mode = 'login') {
     <form id="f">
       ${reg ? `<label>Full name</label><input name="full_name" required maxlength="100">
       <label>Grade / section</label><input name="grade" required maxlength="30">
-      <label>School email</label><input name="email" type="email" required maxlength="120" autocomplete="email" placeholder="you@your-school-domain">` : ''}
+      <label>School email</label><input name="email" type="email" required maxlength="120" autocomplete="email" placeholder="yourname@hcdc.edu.ph">` : ''}
       <label>${ROLE === 'admin' ? 'Admin username' : 'Student ID'}</label><input name="student_id" required maxlength="30" autocomplete="username">
       <label>Password</label><input name="password" type="password" required minlength="${reg ? 8 : 1}" autocomplete="${reg ? 'new-password' : 'current-password'}">
       <div id="msg"></div>
@@ -53,9 +53,9 @@ function authView(mode = 'login') {
   $('#f').addEventListener('submit', async e => {
     e.preventDefault(); const b = form(e.target);
     try {
-      if (reg) { await api('register', b); return verifyView(b.student_id, 'Account created. We sent a 6-digit code to your school email.'); }
+      if (reg) { await api('register', b); authView('login'); return note('Account created. You can log in now.', 'good'); }
       const d = await api('login', { ...b, role: ROLE }); user = d.user; csrf = d.csrf; home();
-    } catch (er) { if (er.data && er.data.verify) return verifyView(b.student_id, er.message); note(er.message); }
+    } catch (er) { note(er.message); }
   });
 }
 function verifyView(sid, intro) {
@@ -214,14 +214,14 @@ async function itemsView() {
 }
 async function catalogView() {
   const items = await api('catalog');
-  $('#view').innerHTML = seg('catalog') + (items.length ? `<div class="grid">${items.map(i => `<div class="item found">${pic(i)}<b>${esc(i.name)}</b>
+  $('#view').innerHTML = seg('catalog') + (items.length ? `<div class="grid">${items.map(i => `<div class="item found pick">${pic(i)}<b>${esc(i.name)}</b>
     <p>${esc(i.category)} · found at ${esc(i.location)} · ${esc(i.date_event)}</p><p>${esc(i.description)}</p>
     <div class="row"><button class="sm" data-c="${i.id}">This is mine</button></div></div>`).join('')}</div>` : empty('No found items are being held right now.'));
   document.querySelectorAll('[data-c]').forEach(b => b.onclick = () => claimForm(+b.dataset.c, items.find(i => i.id == b.dataset.c)));
 }
 async function lostView() {
   const items = await api('lost_catalog');
-  $('#view').innerHTML = seg('lostcat') + (items.length ? `<div class="grid">${items.map(i => `<div class="item lost">${pic(i)}<b>${esc(i.name)}</b>
+  $('#view').innerHTML = seg('lostcat') + (items.length ? `<div class="grid">${items.map(i => `<div class="item lost pick">${pic(i)}<b>${esc(i.name)}</b>
     <p>${esc(i.category)} · lost near ${esc(i.location)} · ${esc(i.date_event)}</p><p>${esc(i.description)}</p>
     <p>Found this? Please bring it to the admin office.</p>
     <div class="row"><button class="sm" data-f="${i.id}">I found this</button></div></div>`).join('')}</div>` : empty('No lost items have been reported right now.'));
@@ -237,6 +237,9 @@ function claimForm(id, it, mode = 'claim') {
     <form id="f">
       <label>Your Student ID</label>
       <input name="proof_student_id" required maxlength="30" value="${esc(user.student_id)}">
+
+      <label>School email</label>
+      <input name="school_email" type="email" required maxlength="120" autocomplete="email" placeholder="yourname@hcdc.edu.ph" value="${esc(user.email || '')}" ${user.email ? 'readonly' : ''}>
 
       <label>${isFinder ? 'Where and when did you find it?' : 'Where and when did you last see this item?'}</label>
       <input name="last_seen_location" required maxlength="150" placeholder="${isFinder ? 'e.g. MH123, under the back row desk, Nov 27 around 3 PM' : 'e.g. Room MH123 after our 2:30 PM class'}">
@@ -283,11 +286,25 @@ function claimForm(id, it, mode = 'claim') {
         const ud = await up.json();
         if (!up.ok) throw new Error(ud.error || 'Photo upload failed');
       }
-      show('claims');
-      note('Submitted! The admin will review your verification details.', 'good');
+      return claimVerifyView(r.id, b.school_email);
     } catch (er) {
       note(er.message);
     }
+  });
+}
+function claimVerifyView(cid, email) {
+  $('#view').innerHTML = `<div class="card">
+    <h2>Verify your school email</h2>
+    <p class="sub">We sent a 6-digit code to ${esc(email)}. Enter it to finish sending your claim. The code expires in 15 minutes.</p>
+    <form id="f"><label>6-digit code</label>
+      <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code">
+      <div id="msg"></div>
+      <div class="row" style="margin-top:14px"><button type="button" class="ghost" id="rs">Send a new code</button><button style="flex:1">Verify &amp; send claim</button></div>
+    </form></div>`;
+  $('#rs').onclick = async () => { try { await api('claim_resend', { id: cid }); note('A new code was sent.', 'good'); } catch (er) { note(er.message); } };
+  $('#f').addEventListener('submit', async e => {
+    e.preventDefault();
+    try { await api('claim_verify', { id: cid, code: form(e.target).code }); show('claims'); note('Claim sent! The admin will review it.', 'good'); } catch (er) { note(er.message); }
   });
 }
 async function claimsView() {
@@ -295,7 +312,7 @@ async function claimsView() {
   $('#view').innerHTML = cl.length ? `<div class="grid">${cl.map(c => `<div class="item">
     ${c.proof_photo ? `<img class="thumb" src="uploads/${esc(c.proof_photo)}" alt="Proof photo" loading="lazy">` : ''}
     <b>${esc(c.item_name)}</b> <span class="tag ${c.status}">${c.status}</span>
-    ${admin ? `<p>Claimant: ${esc(c.claimant)} (account ${esc(c.claimant_sid)})</p><p>ID given: ${esc(c.proof_student_id)} ${c.proof_student_id === c.claimant_sid ? '✓ matches' : '✗ does not match'}</p>` : ''}
+    ${admin ? `<p>Claimant: ${esc(c.claimant)} (account ${esc(c.claimant_sid)})</p><p>ID given: ${esc(c.proof_student_id)} ${c.proof_student_id === c.claimant_sid ? '✓ matches' : '✗ does not match'}</p><p>School email: ${esc(c.school_email || '—')}</p>` : ''}
     ${c.last_seen_location ? `<p><b>Last seen / found at:</b> ${esc(c.last_seen_location)}</p>` : ''}
     <p><b>Proof:</b> ${esc(c.proof_text)}</p>
     ${admin && c.status === 'pending' ? `<div class="row"><button class="sm ok" data-a="${c.id}">Approve</button><button class="sm bad" data-r="${c.id}">Reject</button></div>` : ''}</div>`).join('')}</div>` : empty('No claims yet.');

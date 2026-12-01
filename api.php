@@ -18,6 +18,13 @@ function need(?string $role = null): array {
     if ($role && $u['role'] !== $role) fail('Not allowed.', 403);
     return $u;
 }
+function school_email(string $v): string {
+    $v = strtolower(clean($v));
+    if (!filter_var($v, FILTER_VALIDATE_EMAIL) || mb_strlen($v) > 120 || !str_ends_with($v, '@hcdc.edu.ph')) {
+        fail('Enter your HCDC school email (ending in @hcdc.edu.ph).');
+    }
+    return $v;
+}
 function check_len(string $v, int $min, int $max, string $label): string {
     $l = mb_strlen($v); if ($l < $min || $l > $max) fail("$label must be $min-$max characters."); return $v;
 }
@@ -66,13 +73,7 @@ case 'register':
     if (!preg_match('/^[A-Za-z0-9\-]+$/', $sid)) fail('Student ID may only use letters, numbers and dashes.');
     $name = check_len(clean($in['full_name'] ?? ''), 2, 100, 'Full name');
     $grade = check_len(clean($in['grade'] ?? ''), 1, 30, 'Grade / section');
-    $email = clean($in['email'] ?? '');
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($email) > 120) {
-        fail('Enter a valid school email address.');
-    }
-    // Optional domain restriction example:
-    // if (!str_ends_with(strtolower($email), '@hcdc.edu.ph')) fail('Use your school email address.');
-
+    $email = school_email((string)($in['email'] ?? ''));
     $pw = (string)($in['password'] ?? '');
     if (strlen($pw) < 8) fail('Password must be at least 8 characters.');
 
@@ -80,13 +81,8 @@ case 'register':
     $st->execute([$sid]);
     if ($st->fetch()) fail('That Student ID is already registered.', 409);
 
-    $code = (string)random_int(100000, 999999);
-    $expires = date('Y-m-d H:i:s', time() + 900);
-
-    $st = db()->prepare("INSERT INTO users (student_id, full_name, grade, email, email_verified, verify_code, verify_expires, password_hash, role) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'student')");
-    $st->execute([$sid, $name, $grade, $email, $code, $expires, password_hash($pw, PASSWORD_DEFAULT)]);
-
-    send_verification_email($email, $name, $code);
+    $st = db()->prepare("INSERT INTO users (student_id, full_name, grade, email, password_hash, role) VALUES (?, ?, ?, ?, ?, 'student')");
+    $st->execute([$sid, $name, $grade, $email, password_hash($pw, PASSWORD_DEFAULT)]);
     out(['ok' => true], 201);
 
 case 'login':
@@ -99,10 +95,6 @@ case 'login':
     $st->execute([$sid, $role]);
     $u = $st->fetch();
     if (!$u || !password_verify($pw, $u['password_hash'])) fail('Wrong ID or password.', 401);
-
-    if ($role === 'student' && !(int)($u['email_verified'] ?? 0)) {
-        out(['error' => 'Please verify your email first.', 'verify' => true], 403);
-    }
 
     start_session_for($u);
     out(session_payload());
@@ -213,19 +205,68 @@ case 'claim_create':
     $proof = check_len(clean($in['proof_text'] ?? ''), 10, 1000, 'Proof details');
     $psid = clean($in['proof_student_id'] ?? '');
     if ($psid !== $u['student_id']) fail('Enter your own Student ID to verify.');
+    $semail = (string)($u['email'] ?? '');
+    if ($semail === '') {
+        $semail = school_email((string)($in['school_email'] ?? ''));
+        db()->prepare('UPDATE users SET email=? WHERE id=?')->execute([$semail, $u['id']]);
+        $_SESSION['user']['email'] = $semail;
+    }
 
     $st = db()->prepare("SELECT id, type FROM items WHERE id=? AND status IN ('stored','pending')");
     $st->execute([$iid]);
     $item = $st->fetch();
     if (!$item) fail('That item is not available.', 404);
 
+    // drop an earlier attempt that was never verified, so the student can retry
+    db()->prepare("DELETE FROM claims WHERE item_id=? AND claimant_id=? AND status='pending' AND email_verified=0")->execute([$iid, $u['id']]);
+
     $st = db()->prepare("SELECT id FROM claims WHERE item_id=? AND claimant_id=? AND status='pending'");
     $st->execute([$iid, $u['id']]);
     if ($st->fetch()) fail('You already submitted a request for this item.', 409);
 
-    $st = db()->prepare('INSERT INTO claims (item_id, claimant_id, proof_student_id, last_seen_location, proof_text) VALUES (?, ?, ?, ?, ?)');
-    $st->execute([$iid, $u['id'], $psid, $lastSeen, $proof]);
-    out(['ok' => true, 'id' => (int)db()->lastInsertId()], 201);
+    $code = (string)random_int(100000, 999999);
+    $expires = date('Y-m-d H:i:s', time() + 900);
+
+    $st = db()->prepare('INSERT INTO claims (item_id, claimant_id, proof_student_id, school_email, last_seen_location, proof_text, email_verified, verify_code, verify_expires) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)');
+    $st->execute([$iid, $u['id'], $psid, $semail, $lastSeen, $proof, $code, $expires]);
+    $cid = (int)db()->lastInsertId();
+
+    send_verification_email($semail, $u['full_name'], $code);
+    out(['ok' => true, 'id' => $cid], 201);
+
+case 'claim_verify':
+    $u = need('student');
+    $id = (int)($in['id'] ?? 0);
+    $code = preg_replace('/\D/', '', (string)($in['code'] ?? ''));
+    if (strlen($code) !== 6) fail('Enter the 6-digit verification code.');
+
+    $st = db()->prepare('SELECT id, email_verified, verify_code, verify_expires FROM claims WHERE id=? AND claimant_id=?');
+    $st->execute([$id, $u['id']]);
+    $c = $st->fetch();
+    if (!$c) fail('Claim not found.', 404);
+    if ((int)$c['email_verified'] === 1) out(['ok' => true]);
+    if (!$c['verify_code'] || !$c['verify_expires'] || strtotime($c['verify_expires']) < time()) {
+        fail('That code has expired. Click "Send a new code".');
+    }
+    if (!hash_equals((string)$c['verify_code'], $code)) fail('Invalid verification code.');
+
+    db()->prepare('UPDATE claims SET email_verified=1, verify_code=NULL, verify_expires=NULL WHERE id=?')->execute([$id]);
+    out(['ok' => true]);
+
+case 'claim_resend':
+    $u = need('student');
+    $id = (int)($in['id'] ?? 0);
+    $st = db()->prepare('SELECT id, school_email, email_verified FROM claims WHERE id=? AND claimant_id=?');
+    $st->execute([$id, $u['id']]);
+    $c = $st->fetch();
+    if (!$c) fail('Claim not found.', 404);
+    if ((int)$c['email_verified'] === 1) fail('This claim is already verified.');
+
+    $code = (string)random_int(100000, 999999);
+    $expires = date('Y-m-d H:i:s', time() + 900);
+    db()->prepare('UPDATE claims SET verify_code=?, verify_expires=? WHERE id=?')->execute([$code, $expires, $id]);
+    send_verification_email($c['school_email'], $u['full_name'], $code);
+    out(['ok' => true]);
 
     
     case 'claim_photo':
@@ -253,8 +294,8 @@ case 'claim_create':
 
 case 'claims_list':
     $u = need();
-    $sql = 'SELECT c.*, i.name item_name, u.full_name claimant, u.student_id claimant_sid FROM claims c JOIN items i ON i.id=c.item_id JOIN users u ON u.id=c.claimant_id';
-    if ($u['role'] === 'admin') { $rows = db()->query("$sql ORDER BY c.created_at DESC")->fetchAll(); }
+    $sql = 'SELECT c.id, c.item_id, c.claimant_id, c.proof_student_id, c.school_email, c.last_seen_location, c.proof_text, c.proof_photo, c.status, c.email_verified, c.created_at, i.name item_name, u.full_name claimant, u.student_id claimant_sid FROM claims c JOIN items i ON i.id=c.item_id JOIN users u ON u.id=c.claimant_id';
+    if ($u['role'] === 'admin') { $rows = db()->query("$sql WHERE c.email_verified=1 ORDER BY c.created_at DESC")->fetchAll(); }
     else { $st = db()->prepare("$sql WHERE c.claimant_id=? ORDER BY c.created_at DESC"); $st->execute([$u['id']]); $rows = $st->fetchAll(); }
     out($rows);
 
@@ -262,7 +303,7 @@ case 'claim_decide':
     need('admin'); $id = (int)($in['id'] ?? 0); $dec = $in['decision'] ?? '';
     if (!in_array($dec, ['approved', 'rejected'], true)) fail('Bad decision.');
     $pdo = db(); $pdo->beginTransaction();
-    $st = $pdo->prepare("UPDATE claims SET status=? WHERE id=? AND status='pending'"); $st->execute([$dec, $id]);
+    $st = $pdo->prepare("UPDATE claims SET status=? WHERE id=? AND status='pending' AND email_verified=1"); $st->execute([$dec, $id]);
     if ($st->rowCount() === 0) { $pdo->rollBack(); fail('Claim already decided.', 409); }
     if ($dec === 'approved') {
         $pdo->prepare("UPDATE items SET status='returned' WHERE id=(SELECT item_id FROM (SELECT item_id FROM claims WHERE id=?) t)")->execute([$id]);
